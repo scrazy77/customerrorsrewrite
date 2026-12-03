@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"log"
 	"net"
@@ -70,7 +71,7 @@ func TestMatchingResponseIsReplaced(t *testing.T) {
 		if r.URL.Path != "/fallback/x.png" {
 			t.Errorf("fallback path = %q", r.URL.Path)
 		}
-		if r.Header.Get("Proxy-Authorization") != "" {
+		if r.Header.Get("Proxy-Authorization") != "" || r.Header.Get("X-Hop") != "" {
 			t.Error("hop-by-hop request header forwarded")
 		}
 		if r.Header.Get("X-Keep") != "1" {
@@ -79,6 +80,8 @@ func TestMatchingResponseIsReplaced(t *testing.T) {
 		w.Header().Add("Vary", "Accept")
 		w.Header().Add("Vary", "Origin")
 		w.Header().Set("Content-Type", "image/png")
+		w.Header().Set("Connection", "X-Hop-Resp")
+		w.Header().Set("X-Hop-Resp", "1")
 		w.WriteHeader(200)
 		_, _ = w.Write([]byte("from-fallback"))
 	}))
@@ -92,6 +95,8 @@ func TestMatchingResponseIsReplaced(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/img/x.png", nil)
 	req.Header.Set("Proxy-Authorization", "secret")
 	req.Header.Set("X-Keep", "1")
+	req.Header.Set("Connection", "X-Hop")
+	req.Header.Set("X-Hop", "1")
 	rec := httptest.NewRecorder()
 	rec.Header().Set("X-Outer", "kept") // as an outer middleware would, before calling us
 	rec.Header().Set("Content-Type", "text/plain")
@@ -102,6 +107,9 @@ func TestMatchingResponseIsReplaced(t *testing.T) {
 	}
 	if rec.Header().Get("X-Original") != "" {
 		t.Error("intercepted response header leaked")
+	}
+	if rec.Header().Get("X-Hop-Resp") != "" {
+		t.Error("response header named in Connection forwarded")
 	}
 	if rec.Header().Get("X-Outer") != "kept" {
 		t.Error("header set by an outer middleware was dropped")
@@ -208,6 +216,94 @@ func TestFallbackCopyErrorAbortsConnection(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Two layers: the inner layer's fallback answers 404 with a body that breaks off. The outer layer
+// swallows that 404 and serves its own fallback, so the client must get that, not a dead connection.
+func TestSwallowedBrokenResponseDoesNotAbort(t *testing.T) {
+	broken404 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, buf, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		_, _ = buf.WriteString("HTTP/1.1 404 Not Found\r\nTransfer-Encoding: chunked\r\n\r\n7\r\npartial\r\n")
+		_ = buf.Flush()
+		_ = conn.Close()
+	}))
+	defer broken404.Close()
+	good := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("outer fallback"))
+	}))
+	defer good.Close()
+
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(500) })
+	inner, err := New(context.Background(), next, &Config{
+		TargetService: broken404.URL, MatchPattern: `(.+)(png)`, ReplaceRule: `$1$2@$2`, ResponseCode: 500,
+	}, "inner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	outerCfg := &Config{TargetService: good.URL, MatchPattern: `^/img/(.*)`, ReplaceRule: `/f/$1`, ResponseCode: 404}
+	outer, err := New(context.Background(), inner, outerCfg, "outer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Like Traefik v3.7, which wraps the writer the outer plugin passes on (exitLike).
+	type entryKey struct{}
+	outer37, err := New(context.Background(), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		inner.ServeHTTP(exitLike{w, r.Context().Value(entryKey{}).(http.ResponseWriter)}, r)
+	}), outerCfg, "outer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	via37 := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		outer37.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), entryKey{}, w)))
+	})
+
+	for _, tc := range []struct {
+		name string
+		h2   bool
+		h    http.Handler
+	}{
+		{"http1", false, outer},
+		{"http1, Traefik v3.7 plugin writer wrapping", false, via37},
+		{"http2, Traefik v3.7 plugin writer wrapping", true, via37},
+		{"http1, writer without write deadlines (hijack)", false, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { outer.ServeHTTP(hijackOnly{w}, r) })},
+		{"http2", true, outer},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewUnstartedServer(tc.h)
+			srv.EnableHTTP2 = tc.h2
+			srv.StartTLS()
+			defer srv.Close()
+			resp, err := srv.Client().Get(srv.URL + "/img/x.png")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer resp.Body.Close()
+			b, err := io.ReadAll(resp.Body)
+			if err != nil || resp.StatusCode != 200 || string(b) != "outer fallback" {
+				t.Fatalf("got %d %q, err %v", resp.StatusCode, b, err)
+			}
+		})
+	}
+}
+
+// exitLike mimics the writer Traefik v3.7 gives to the next handler of a plugin: write deadlines
+// go through the plugin's writer, or past it (entry) when that doesn't support them.
+type exitLike struct {
+	http.ResponseWriter
+	entry http.ResponseWriter
+}
+
+func (w exitLike) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w exitLike) SetWriteDeadline(d time.Time) error {
+	if err := http.NewResponseController(w.ResponseWriter).SetWriteDeadline(d); !errors.Is(err, http.ErrNotSupported) {
+		return err
+	}
+	return http.NewResponseController(w.entry).SetWriteDeadline(d)
 }
 
 // hijackOnly hides SetWriteDeadline and Unwrap, like the response writers of Traefik v3.0.

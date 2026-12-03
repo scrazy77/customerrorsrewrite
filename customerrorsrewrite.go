@@ -9,7 +9,9 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"reflect"
 	"regexp"
+	"strings"
 	"time"
 )
 
@@ -127,7 +129,7 @@ func (c *CustomErrorsRewrite) fallback(rw http.ResponseWriter, req *http.Request
 
 	copyHeaders(rw.Header(), resp.Header)
 	rw.WriteHeader(resp.StatusCode)
-	if _, err := io.Copy(rw, resp.Body); err != nil {
+	if _, err := io.Copy(rw, resp.Body); err != nil && !swallowed(rw) {
 		// The status is already out: make the client see a truncated response, not one that ends
 		// cleanly. A write deadline in the past resets an HTTP/2 stream and fails the rest of an
 		// HTTP/1 response; where that isn't supported (Traefik v3.0's writers, and its Yaegi hides the
@@ -151,10 +153,20 @@ func internalError(rw http.ResponseWriter) {
 }
 
 // copyHeaders replaces each src header in dst (multiple values kept), so a fallback header wins
-// over a same-name one an outer middleware set.
+// over a same-name one an outer middleware set. Hop-by-hop headers are skipped, including the ones
+// named in Connection (RFC 9110 §7.6.1). Only runs when a fallback happens.
 func copyHeaders(dst, src http.Header) {
+	var named map[string]bool
+	for _, v := range src.Values("Connection") {
+		for _, f := range strings.Split(v, ",") {
+			if named == nil {
+				named = map[string]bool{}
+			}
+			named[http.CanonicalHeaderKey(strings.TrimSpace(f))] = true
+		}
+	}
 	for k, vs := range src {
-		if !hopHeaders[http.CanonicalHeaderKey(k)] {
+		if ck := http.CanonicalHeaderKey(k); !hopHeaders[ck] && !named[ck] {
 			dst[k] = vs
 		}
 	}
@@ -183,6 +195,28 @@ func (i *interceptor) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 		return hj.Hijack()
 	}
 	return nil, nil, http.ErrNotSupported
+}
+
+// swallowed reports whether an outer layer of this plugin is replacing the response written to rw:
+// then a broken body in it must not abort the client connection. It follows Unwrap through
+// Traefik's wrappers (v3.7 wraps the writer a plugin passes on, and lets deadlines and hijacking
+// get past it), via reflect because Yaegi can't assert compiled values to an Unwrap interface.
+func swallowed(rw http.ResponseWriter) bool {
+	for rw != nil {
+		if ic, ok := rw.(*interceptor); ok {
+			if ic.matched {
+				return true
+			}
+			rw = ic.rw
+			continue
+		}
+		m := reflect.ValueOf(rw).MethodByName("Unwrap")
+		if !m.IsValid() || m.Type().NumIn() != 0 || m.Type().NumOut() != 1 {
+			return false
+		}
+		rw, _ = m.Call(nil)[0].Interface().(http.ResponseWriter)
+	}
+	return false
 }
 
 func (i *interceptor) WriteHeader(code int) {
