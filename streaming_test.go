@@ -1,10 +1,12 @@
 package customerrorsrewrite
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -76,6 +78,7 @@ func TestMatchingResponseIsReplaced(t *testing.T) {
 		}
 		w.Header().Add("Vary", "Accept")
 		w.Header().Add("Vary", "Origin")
+		w.Header().Set("Content-Type", "image/png")
 		w.WriteHeader(200)
 		_, _ = w.Write([]byte("from-fallback"))
 	}))
@@ -91,6 +94,7 @@ func TestMatchingResponseIsReplaced(t *testing.T) {
 	req.Header.Set("X-Keep", "1")
 	rec := httptest.NewRecorder()
 	rec.Header().Set("X-Outer", "kept") // as an outer middleware would, before calling us
+	rec.Header().Set("Content-Type", "text/plain")
 	newMW(t, next, target.URL).ServeHTTP(rec, req)
 
 	if rec.Code != 200 || rec.Body.String() != "from-fallback" {
@@ -105,24 +109,39 @@ func TestMatchingResponseIsReplaced(t *testing.T) {
 	if got := rec.Header().Values("Vary"); len(got) != 2 {
 		t.Errorf("fallback multi-valued header collapsed: %v", got)
 	}
+	if got := rec.Header().Values("Content-Type"); len(got) != 1 || got[0] != "image/png" {
+		t.Errorf("fallback header must replace the outer one: Content-Type=%v", got)
+	}
 }
 
-// An inner middleware may rewrite req.URL.Path in place (e.g. replacePathRegex): the fallback URL
-// must still be built from the path this middleware matched.
-func TestFallbackUsesPathSeenByMiddleware(t *testing.T) {
+// As in v0.0.8, MatchPattern is checked against req.URL.Path once the status matches: an inner
+// middleware (e.g. replacePathRegex) may have rewritten it in place.
+func TestPathRewrittenByInnerMiddleware(t *testing.T) {
 	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		_, _ = w.Write([]byte("fallback:" + r.URL.Path))
 	}))
 	defer target.Close()
 
-	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		r.URL.Path = "/rewritten/x.png"
-		w.WriteHeader(404)
-	})
-	rec := httptest.NewRecorder()
-	newMW(t, next, target.URL).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/img/x.png", nil))
-	if rec.Code != 200 || rec.Body.String() != "fallback:/fallback/x.png" {
-		t.Fatalf("got %d %q", rec.Code, rec.Body.String())
+	for _, tc := range []struct {
+		name, in, rewritten string
+		code                int
+		body                string
+	}{
+		{"rewritten into the pattern", "/other/x.png", "/img/x.png", 200, "fallback:/fallback/x.png"},
+		{"rewritten out of the pattern", "/img/x.png", "/other/x.png", 404, "original"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				r.URL.Path = tc.rewritten
+				w.WriteHeader(404)
+				_, _ = w.Write([]byte("original"))
+			})
+			rec := httptest.NewRecorder()
+			newMW(t, next, target.URL).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, tc.in, nil))
+			if rec.Code != tc.code || rec.Body.String() != tc.body {
+				t.Fatalf("got %d %q, want %d %q", rec.Code, rec.Body.String(), tc.code, tc.body)
+			}
+		})
 	}
 }
 
@@ -142,17 +161,60 @@ func TestFallbackCopyErrorAbortsConnection(t *testing.T) {
 	defer target.Close()
 
 	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(404) })
-	srv := httptest.NewServer(newMW(t, next, target.URL))
-	defer srv.Close()
-
-	resp, err := http.Get(srv.URL + "/img/x.png")
+	inner := newMW(t, next, target.URL)
+	outer, err := New(context.Background(), inner, &Config{
+		TargetService: target.URL, MatchPattern: `^/img/`, ReplaceRule: `/unused`, ResponseCode: 500,
+	}, "outer")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
-	if b, err := io.ReadAll(resp.Body); err == nil {
-		t.Fatalf("truncated fallback looked complete: %d %q", resp.StatusCode, b)
+	hijackOnlyWriter := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { inner.ServeHTTP(hijackOnly{w}, r) })
+	hijackOnlyTwoLayers := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { outer.ServeHTTP(hijackOnly{w}, r) })
+
+	for _, tc := range []struct {
+		name string
+		h2   bool
+		h    http.Handler
+	}{
+		{"http1", false, inner},
+		{"http1, writer without write deadlines (hijack)", false, hijackOnlyWriter},
+		{"http1, two layers", false, outer},
+		{"http1, two layers, writer without write deadlines (hijack)", false, hijackOnlyTwoLayers},
+		{"http2", true, inner},
+		{"http2, two layers", true, outer},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewUnstartedServer(tc.h)
+			srv.EnableHTTP2 = tc.h2
+			srv.StartTLS()
+			defer srv.Close()
+
+			ok, err := srv.Client().Get(srv.URL + "/other") // setup check: a normal response gets through
+			if err != nil {
+				t.Fatal(err)
+			}
+			ok.Body.Close()
+			if tc.h2 != (ok.ProtoMajor == 2) {
+				t.Fatalf("got %s", ok.Proto)
+			}
+
+			resp, err := srv.Client().Get(srv.URL + "/img/x.png")
+			if err != nil {
+				return // aborted before the status went out: also not a complete response
+			}
+			defer resp.Body.Close()
+			if b, err := io.ReadAll(resp.Body); err == nil {
+				t.Fatalf("truncated fallback looked complete: %d %q", resp.StatusCode, b)
+			}
+		})
 	}
+}
+
+// hijackOnly hides SetWriteDeadline and Unwrap, like the response writers of Traefik v3.0.
+type hijackOnly struct{ http.ResponseWriter }
+
+func (h hijackOnly) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	return h.ResponseWriter.(http.Hijacker).Hijack()
 }
 
 // Nested chain: a 404 fallback layer wrapping a 500 fallback layer.

@@ -1,11 +1,13 @@
 package customerrorsrewrite
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"regexp"
 	"time"
@@ -53,12 +55,8 @@ func CreateConfig() *Config {
 // Non-matching responses are streamed as-is (no buffering). Nothing is logged on the hot path:
 // Traefik records plugin stderr as ERROR lines.
 func (c *CustomErrorsRewrite) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
-	// Without a MatchPattern no fallback can happen (same as before), and the pattern is checked
-	// up front so non-candidate requests skip all interception.
-	// MatchPattern and ReplaceRule both apply to the path as this middleware sees it: an inner
-	// middleware (e.g. replacePathRegex) may rewrite req.URL.Path in place.
-	path := req.URL.Path
-	if c.regex == nil || !c.regex.MatchString(path) {
+	// Without a MatchPattern no fallback can happen (same as before).
+	if c.regex == nil {
 		c.next.ServeHTTP(rw, req)
 		return
 	}
@@ -70,7 +68,7 @@ func (c *CustomErrorsRewrite) ServeHTTP(rw http.ResponseWriter, req *http.Reques
 	}
 
 	outer := rw.Header().Clone() // set by outer middlewares before us; the fallback response keeps them
-	ic := &interceptor{rw: rw, code: c.config.ResponseCode}
+	ic := &interceptor{rw: rw, code: c.config.ResponseCode, req: req, re: c.regex}
 	c.next.ServeHTTP(ic, req)
 	if !ic.matched {
 		return
@@ -83,7 +81,7 @@ func (c *CustomErrorsRewrite) ServeHTTP(rw http.ResponseWriter, req *http.Reques
 	for k, vs := range outer {
 		h[k] = vs
 	}
-	c.fallback(rw, req, path, body)
+	c.fallback(rw, req, body)
 }
 
 // bufferBody reads a request body (if any, up to maxBufferedBody) so it can be replayed.
@@ -101,9 +99,9 @@ func bufferBody(req *http.Request) ([]byte, bool) {
 	return b, true
 }
 
-func (c *CustomErrorsRewrite) fallback(rw http.ResponseWriter, req *http.Request, path string, body []byte) {
+func (c *CustomErrorsRewrite) fallback(rw http.ResponseWriter, req *http.Request, body []byte) {
 	// The original query string is intentionally not forwarded (unchanged behaviour).
-	targetURL := c.config.TargetService + c.regex.ReplaceAllString(path, c.config.ReplaceRule)
+	targetURL := c.config.TargetService + c.regex.ReplaceAllString(req.URL.Path, c.config.ReplaceRule)
 
 	var reqBody io.Reader
 	if body != nil {
@@ -130,14 +128,18 @@ func (c *CustomErrorsRewrite) fallback(rw http.ResponseWriter, req *http.Request
 	copyHeaders(rw.Header(), resp.Header)
 	rw.WriteHeader(resp.StatusCode)
 	if _, err := io.Copy(rw, resp.Body); err != nil {
-		// The status is already out: drop the connection so the client sees a truncated response
-		// instead of a cleanly terminated chunked one. Not panic(http.ErrAbortHandler): Yaegi wraps
-		// the panic value, so Traefik logs a crash and v3.0 appends an error body to the response.
-		// shortcut: HTTP/2 and inner layers of stacked instances can't hijack, so there it stays a
-		// clean end; Content-Length responses are still caught by net/http (short body).
-		if hj, ok := rw.(http.Hijacker); ok {
-			if conn, _, herr := hj.Hijack(); herr == nil {
-				_ = conn.Close()
+		// The status is already out: make the client see a truncated response, not one that ends
+		// cleanly. A write deadline in the past resets an HTTP/2 stream and fails the rest of an
+		// HTTP/1 response; where that isn't supported (Traefik v3.0's writers, and its Yaegi hides the
+		// interceptor's Unwrap), hijack and close the connection. Not panic(http.ErrAbortHandler):
+		// Yaegi wraps the panic value, so Traefik logs a crash and v3.0 appends an error body.
+		// shortcut: HTTP/2 on Traefik v3.0 still ends cleanly; Content-Length responses are caught by
+		// net/http anyway (short body).
+		if http.NewResponseController(rw).SetWriteDeadline(time.Unix(1, 0)) != nil {
+			if hj, ok := rw.(http.Hijacker); ok {
+				if conn, _, herr := hj.Hijack(); herr == nil {
+					_ = conn.Close()
+				}
 			}
 		}
 	}
@@ -148,34 +150,47 @@ func internalError(rw http.ResponseWriter) {
 	_, _ = rw.Write([]byte("Internal Server Error"))
 }
 
+// copyHeaders replaces each src header in dst (multiple values kept), so a fallback header wins
+// over a same-name one an outer middleware set.
 func copyHeaders(dst, src http.Header) {
 	for k, vs := range src {
-		if hopHeaders[http.CanonicalHeaderKey(k)] {
-			continue
-		}
-		for _, v := range vs {
-			dst.Add(k, v)
+		if !hopHeaders[http.CanonicalHeaderKey(k)] {
+			dst[k] = vs
 		}
 	}
 }
 
-// interceptor forwards a response unchanged unless its status equals code; a matching response
-// is swallowed (status, and body discarded) so the fallback response can be written instead.
+// interceptor forwards a response unchanged unless its status equals code and req's path matches
+// re; such a response is swallowed (status, and body discarded) so the fallback can be written
+// instead. The path is read at that point, as in v0.0.8: an inner middleware such as
+// replacePathRegex may have rewritten it in place.
 type interceptor struct {
 	rw          http.ResponseWriter
 	code        int
+	req         *http.Request
+	re          *regexp.Regexp
 	matched     bool
 	wroteHeader bool
 }
 
 func (i *interceptor) Header() http.Header { return i.rw.Header() }
 
+// Unwrap and Hijack let an inner layer reach the real writer, to abort a truncated fallback.
+func (i *interceptor) Unwrap() http.ResponseWriter { return i.rw }
+
+func (i *interceptor) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	if hj, ok := i.rw.(http.Hijacker); ok {
+		return hj.Hijack()
+	}
+	return nil, nil, http.ErrNotSupported
+}
+
 func (i *interceptor) WriteHeader(code int) {
 	if i.wroteHeader {
 		return
 	}
 	i.wroteHeader = true
-	if code == i.code {
+	if code == i.code && i.re.MatchString(i.req.URL.Path) {
 		i.matched = true
 		return
 	}
