@@ -103,6 +103,53 @@ func TestMatchingResponseIsReplaced(t *testing.T) {
 	}
 }
 
+// Nested chain: a 404 fallback layer wrapping a 500 fallback layer.
+// When the inner @ext retry also 404s, the outer layer must fetch from its own target, and no header
+// from the earlier responses may leak (both layers clear the same header map).
+func TestNestedFallbackChain(t *testing.T) {
+	ec := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Stage", "ec")
+		_, _ = w.Write([]byte("ec:" + r.URL.Path))
+	}))
+	defer ec.Close()
+	retry := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/themes/34/a.jpg@jpg" {
+			t.Errorf("retry path = %q", r.URL.Path)
+		}
+		w.Header().Set("X-Stage", "retry")
+		w.WriteHeader(404)
+	}))
+	defer retry.Close()
+	imgproxy := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Stage", "imgproxy")
+		w.WriteHeader(500)
+		_, _ = w.Write([]byte("imgproxy 500"))
+	})
+
+	inner, err := New(context.Background(), imgproxy, &Config{
+		TargetService: retry.URL, MatchPattern: `(.+)(jpg|jpeg|png|gif)`, ReplaceRule: `$1$2@$2`, ResponseCode: 500,
+	}, "retry-on-500")
+	if err != nil {
+		t.Fatal(err)
+	}
+	outer, err := New(context.Background(), inner, &Config{
+		TargetService: ec.URL, MatchPattern: `/themes/([0-9]+)(.*)`, ReplaceRule: `/theme/$1$2`, ResponseCode: 404,
+	}, "fallback-on-404")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rec := httptest.NewRecorder()
+	outer.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/themes/34/a.jpg", nil))
+
+	if rec.Code != 200 || rec.Body.String() != "ec:/theme/34/a.jpg" {
+		t.Fatalf("got %d %q", rec.Code, rec.Body.String())
+	}
+	if got := rec.Header().Values("X-Stage"); len(got) != 1 || got[0] != "ec" {
+		t.Errorf("headers from earlier responses leaked: X-Stage=%v", got)
+	}
+}
+
 // A path that doesn't match MatchPattern must not be intercepted even on the configured code.
 func TestNonMatchingPathIsNotIntercepted(t *testing.T) {
 	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
