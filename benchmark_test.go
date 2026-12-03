@@ -37,10 +37,11 @@ func BenchmarkServeHTTP(b *testing.B) {
 		b.Fatalf("failed to create middleware: %v", err)
 	}
 
-	req := httptest.NewRequest("GET", "/data/shops/123/themes/456/style.css", nil)
-
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
+		// Fresh request each time: v0.0.8 mutated req.URL.Path on fallback, so reusing one request
+		// only measured the fallback once.
+		req := httptest.NewRequest("GET", "/data/shops/123/themes/456/style.css", nil)
 		rec := httptest.NewRecorder()
 		middleware.ServeHTTP(rec, req)
 	}

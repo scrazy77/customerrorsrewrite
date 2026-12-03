@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -133,13 +134,13 @@ func TestIntegrationFullScenario(t *testing.T) {
 
 // TestIntegrationConcurrentRequests tests the middleware under concurrent load
 func TestIntegrationConcurrentRequests(t *testing.T) {
-	requestCount := 0
+	var requestCount int64
 	// Create target server
 	targetServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requestCount++
+		n := atomic.AddInt64(&requestCount, 1) // handler runs concurrently
 		time.Sleep(10 * time.Millisecond) // Simulate some processing time
 		w.WriteHeader(200)
-		w.Write([]byte(fmt.Sprintf("response-%d", requestCount)))
+		w.Write([]byte(fmt.Sprintf("response-%d", n)))
 	}))
 	defer targetServer.Close()
 
@@ -184,8 +185,8 @@ func TestIntegrationConcurrentRequests(t *testing.T) {
 		<-done
 	}
 
-	if requestCount != concurrency {
-		t.Errorf("expected %d requests to target server, got %d", concurrency, requestCount)
+	if got := atomic.LoadInt64(&requestCount); got != int64(concurrency) {
+		t.Errorf("expected %d requests to target server, got %d", concurrency, got)
 	}
 }
 
@@ -226,8 +227,9 @@ func TestIntegrationLargePayload(t *testing.T) {
 		t.Fatalf("failed to create middleware: %v", err)
 	}
 
-	// Create large payload (1MB)
-	largePayload := strings.Repeat("Hello World! ", 100000)
+	// Large payload just under maxBufferedBody (~910KB); bodies above the cap skip the
+	// fallback, see TestOversizedBodySkipsFallback.
+	largePayload := strings.Repeat("Hello World! ", 70000)
 	
 	req := httptest.NewRequest("POST", "/upload", strings.NewReader(largePayload))
 	rec := httptest.NewRecorder()
