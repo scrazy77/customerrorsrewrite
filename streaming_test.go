@@ -90,6 +90,7 @@ func TestMatchingResponseIsReplaced(t *testing.T) {
 	req.Header.Set("Proxy-Authorization", "secret")
 	req.Header.Set("X-Keep", "1")
 	rec := httptest.NewRecorder()
+	rec.Header().Set("X-Outer", "kept") // as an outer middleware would, before calling us
 	newMW(t, next, target.URL).ServeHTTP(rec, req)
 
 	if rec.Code != 200 || rec.Body.String() != "from-fallback" {
@@ -98,8 +99,59 @@ func TestMatchingResponseIsReplaced(t *testing.T) {
 	if rec.Header().Get("X-Original") != "" {
 		t.Error("intercepted response header leaked")
 	}
+	if rec.Header().Get("X-Outer") != "kept" {
+		t.Error("header set by an outer middleware was dropped")
+	}
 	if got := rec.Header().Values("Vary"); len(got) != 2 {
 		t.Errorf("fallback multi-valued header collapsed: %v", got)
+	}
+}
+
+// An inner middleware may rewrite req.URL.Path in place (e.g. replacePathRegex): the fallback URL
+// must still be built from the path this middleware matched.
+func TestFallbackUsesPathSeenByMiddleware(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("fallback:" + r.URL.Path))
+	}))
+	defer target.Close()
+
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.URL.Path = "/rewritten/x.png"
+		w.WriteHeader(404)
+	})
+	rec := httptest.NewRecorder()
+	newMW(t, next, target.URL).ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/img/x.png", nil))
+	if rec.Code != 200 || rec.Body.String() != "fallback:/fallback/x.png" {
+		t.Fatalf("got %d %q", rec.Code, rec.Body.String())
+	}
+}
+
+// If the fallback body breaks off after the status was sent, the client must see a truncated
+// response, not a chunked one that ends cleanly (a cache would store it as complete).
+func TestFallbackCopyErrorAbortsConnection(t *testing.T) {
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, buf, err := w.(http.Hijacker).Hijack()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		_, _ = buf.WriteString("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n")
+		_ = buf.Flush()
+		_ = conn.Close() // no terminating chunk
+	}))
+	defer target.Close()
+
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(404) })
+	srv := httptest.NewServer(newMW(t, next, target.URL))
+	defer srv.Close()
+
+	resp, err := http.Get(srv.URL + "/img/x.png")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if b, err := io.ReadAll(resp.Body); err == nil {
+		t.Fatalf("truncated fallback looked complete: %d %q", resp.StatusCode, b)
 	}
 }
 
